@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <NoWarn>CS8618;CA2022;CA1416</NoWarn>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>SI5351Beacon</AssemblyName>
+    <RootNamespace>SI5351Beacon</RootNamespace>
+    <AssemblyVersion>1.0.2.0</AssemblyVersion>
+    <FileVersion>1.0.2.0</FileVersion>
+    <Company>PA5DJ</Company>
+    <Product>SI5351 Beacon</Product>
+    <Copyright>Copyright © 2026 Björn Pasteuning - PA5DJ</Copyright>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>SI5351Beacon.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <!-- The only package. It is kept in the repository (..\..\packages, see ..\..\nuget.config): nothing is fetched from nuget.org. -->
+  <ItemGroup>
+    <PackageReference Include="System.IO.Ports" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="SI5351Beacon.ico">
+      <LogicalName>SI5351Beacon.ico</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+</Project>

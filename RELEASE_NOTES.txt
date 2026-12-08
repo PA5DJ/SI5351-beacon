@@ -1,0 +1,19 @@
+SI5351 Beacon v1.0.2
+====================
+
+v1.0.2: flash the firmware from the program: Beacon > Flash firmware to a Nano. No avrdude
+        or Arduino IDE needed; the beacon settings in the Nano are kept.
+
+v1.0.1: fix - after a calibration the FSK beacon could stay on mark (a steady tone). Flash the
+        new firmware (Beacon > Flash firmware to a Nano, or flash_firmware.bat).
+
+v1.0.0: first version.
+        - Up to three independent CW beacons, one per output (CLK0, CLK1, CLK2) of a Si5351A.
+        - FSK keying (F1A): mark and space frequency, a signal is always in the air. Or on / off keying (A1A).
+        - Per beacon: frequency (8 kHz .. 200 MHz), shift, drive, speed (5..60 WPM), free text up to
+          200 characters with prosigns (<AR>), long carrier after the text, pause.
+        - Crystal frequency, load capacitance and correction (ppb) with a calibration helper:
+          hold a steady carrier, type what you measure, the correction is worked out.
+        - Live display of what each beacon sends.
+        - Settings stored in the Nano: it starts beaconing on its own at power-up, no PC needed.
+        - Profiles on the PC.

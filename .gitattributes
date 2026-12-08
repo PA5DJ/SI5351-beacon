@@ -1,0 +1,8 @@
+*.bat text eol=crlf
+*.iss text eol=crlf
+*.nupkg binary
+*.ico binary
+# vendored sources: keep them byte for byte
+firmware/arduino/** -text
+firmware/lib/** -text
+*.png binary

@@ -1,0 +1,11 @@
+bin/
+obj/
+.vs/
+*.user
+firmware/.pio/
+firmware/hex/
+INNO/build/
+INNO/SI5351BeaconSetup_*.exe
+INNO/SI5351BeaconSetup_*.zip
+INNO/SI5351BeaconSetup_*.sha256.txt
+Thumbs.db

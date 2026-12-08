@@ -1,0 +1,4 @@
+Arduino AVR core 1.8.6 (https://github.com/arduino/ArduinoCore-avr), LGPL-2.1.
+Only what an Arduino Nano (ATmega328P) needs: cores\arduino, variants\eightanaloginputs
+(+ variants\standard, which it includes), and the libraries Wire and EEPROM.
+Used by ..\..\build_firmware.bat. Do not edit: replace the folders as a whole to update.
