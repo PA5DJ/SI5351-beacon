@@ -23,6 +23,16 @@
 //      multisynth 6 or 4, and the fractional PLL B is switched between mark and space.
 //    - The crystal correction (ppb) is applied in these calculations.
 //
+//  WSPR (MODE WSPR instead of CW): every output can send a WSPR-2 beacon
+//  (type 1 message: call, 4 character locator, power) - 4-FSK, 1.4648 Hz tone
+//  spacing, 162 symbols of 0.683 s, starting 1 s after an even UTC minute. The
+//  four tones are four register sets with their own best fraction a + b/c
+//  (c up to 2^20 - 1, chosen per tone), so every tone is far within 0.01 Hz
+//  also on VHF. Between transmissions the output is off.
+//  Time (and the locator, if wanted) come from a GPS module: NMEA 9600 baud on
+//  D7 (own receive-only software UART: Timer2 + pin change interrupt, never
+//  blocks interrupts) and optionally the PPS pulse on D8 for the exact second.
+//
 //  Timing: Timer1 ticks at 1 kHz and runs the Morse state machines (no I2C in the
 //  interrupt). The main loop puts the key state on the chip; long serial output
 //  and EEPROM writes keep doing that while they wait, so the keying stays clean
@@ -38,15 +48,16 @@
 #include <Wire.h>
 #include <EEPROM.h>
 #include <avr/pgmspace.h>
+#include <stddef.h>
 
 #define FW_NAME    "SI5351-BEACON"
-#define FW_VERSION "1.0.1"
+#define FW_VERSION "1.1.0"
 
 #define NB         3          // beacons = outputs CLK0..CLK2
 #define TEXT_MAX   200
-#define LINE_MAX   (TEXT_MAX + 16)
+#define LINE_MAX   48         // TEXT is not kept in the line: it streams into the beacon text
 #define CFG_MAGIC  0xBEAC
-#define CFG_LAYOUT 1
+#define CFG_LAYOUT 2
 #define CFG_ADDR   0
 #define SI_ADDR    0x60
 #define LED_PIN    13
@@ -64,6 +75,13 @@ const uint8_t keyPin[NB] = { 2, 3, 4 };
 #define MODE_FSK   0
 #define MODE_OOK   1
 
+#define OP_CW      0
+#define OP_WSPR    1
+
+#define GPS_RX_PIN 7          // PD7 = PCINT23: NMEA from the GPS (TX of the module)
+#define PPS_PIN    8          // PB0 = PCINT0: PPS of the GPS (optional)
+#define CALL_MAX   11
+
 // Si5351 registers (AN619)
 #define R_STATUS   0
 #define R_OE       3
@@ -79,6 +97,21 @@ const uint8_t keyPin[NB] = { 2, 3, 4 };
 #define R_PHASE0   165
 #define R_PLL_RST  177
 #define R_XTAL_CL  183
+
+// Stack watermark: the free RAM is painted at start-up; MEM? counts what was never touched.
+extern uint8_t __bss_end;
+void paintStack()
+{
+  uint8_t here;
+  for (uint8_t *p = &__bss_end; p < &here - 32; p++) *p = 0xA5;
+}
+
+uint16_t stackUntouched()
+{
+  uint16_t n = 0;
+  for (const uint8_t *p = &__bss_end; p < (const uint8_t *)RAMEND && *p == 0xA5; p++) n++;
+  return n;
+}
 
 // ---------------------------------------------------------------------------
 //  Configuration (stored in EEPROM)
@@ -97,6 +130,14 @@ struct BeaconCfg
   char     text[TEXT_MAX + 1];
 };
 
+struct WsprCfg
+{
+  uint32_t freq;      // centre of the WSPR signal, Hz (dial + audio, e.g. 14097100)
+  uint8_t  enable;
+  uint8_t  every;     // transmit in 1 of this many 2 minute slots (random, 1 = every slot)
+  uint8_t  spread;    // Hz: each transmission on freq +- a random part of this (0 = fixed)
+};
+
 struct Config
 {
   uint16_t  magic;
@@ -105,6 +146,13 @@ struct Config
   uint32_t  xtal;     // Hz
   int32_t   corr;     // ppb: the crystal runs this much fast (+) or slow (-)
   BeaconCfg b[NB];
+  // ---- layout 1 ended here (with the crc) ----
+  uint8_t   op;       // OP_CW / OP_WSPR
+  char      call[CALL_MAX + 1];
+  char      loc[7];   // fixed locator (4 or 6 characters)
+  uint8_t   dbm;      // power in the message
+  uint8_t   locGps;   // 1 = locator from the GPS
+  WsprCfg   w[NB];
   uint8_t   crc;
 };
 
@@ -125,13 +173,14 @@ struct Plan
   uint8_t  state;
   uint8_t  pllB;      // keyed through PLL B
   uint8_t  base;      // first register of the 8 that are keyed
-  uint8_t  first;     // first byte that differs between mark and space
+  uint8_t  first;     // first byte that differs between the tones
   uint8_t  count;     // bytes from there to the end of the block (the last one latches)
-  uint8_t  mark[8];
-  uint8_t  space[8];
-  uint64_t markAct;   // what comes out, 0.01 Hz
-  uint64_t spaceAct;
+  uint8_t  rdiv;      // R divider (PLL A outputs) / integer multisynth (PLL B)
+  uint8_t  tone[4][8];// CW: [T_SPACE], [T_MARK]; WSPR: tones 0..3
 };
+
+#define T_SPACE 0
+#define T_MARK  1
 
 Plan plan[NB];
 
@@ -279,7 +328,9 @@ void stepBeacon(uint8_t i)
   setKey(r, 0, u);
 }
 
-ISR(TIMER1_COMPA_vect)
+// ISR_NOBLOCK: the GPS receiver (pin change + Timer2) may interrupt this one - its bit
+// timing must not wait for a Morse step.
+ISR(TIMER1_COMPA_vect, ISR_NOBLOCK)
 {
   for (uint8_t i = 0; i < NB; i++)
   {
@@ -324,6 +375,290 @@ void timerStart()
   OCR1A = 249;
   TCCR1B = (1 << WGM12) | (1 << CS11) | (1 << CS10);
   TIMSK1 = (1 << OCIE1A);
+}
+
+// ---------------------------------------------------------------------------
+//  GPS: receive-only software UART on D7 (9600 baud, 8N1), PPS on D8
+//
+//  The falling edge of the start bit (pin change interrupt) starts Timer2, which
+//  samples the middle of every bit. Interrupts stay enabled all the time, so the
+//  keying timer and the PC serial port are never held up (SoftwareSerial would
+//  block them for a whole character).
+// ---------------------------------------------------------------------------
+
+#define GPS_BUF 32
+volatile uint8_t gpsBuf[GPS_BUF];
+volatile uint8_t gpsHead = 0, gpsTail = 0;
+volatile uint8_t rxBit, rxByte;
+volatile uint32_t dollarMs;          // millis() when the last '$' came in
+volatile uint32_t ppsMs;             // millis() at the last PPS edge
+volatile uint8_t ppsCount = 0;
+uint16_t gpsOverruns = 0;
+volatile uint8_t gpsOverrun = 0;
+
+// Timer2 ticks are 2 us (16 MHz / 32): one bit at 9600 baud = 104.17 us = 52 ticks.
+#define BIT_TICKS   52
+#define FIRST_TICKS 78                // 1.5 bits: the middle of data bit 0
+
+ISR(PCINT2_vect)
+{
+  if (PIND & _BV(PD7)) return;        // only the falling edge of a start bit
+  PCMSK2 &= ~_BV(PCINT23);            // no more edges until the stop bit
+  TCNT2 = 0;
+  OCR2A = FIRST_TICKS - 1;
+  TIFR2 = _BV(OCF2A);
+  rxBit = 0;
+  rxByte = 0;
+  TIMSK2 = _BV(OCIE2A);
+}
+
+ISR(TIMER2_COMPA_vect)
+{
+  OCR2A = BIT_TICKS - 1;
+  uint8_t level = PIND & _BV(PD7);
+  if (rxBit < 8)
+  {
+    rxByte >>= 1;
+    if (level) rxByte |= 0x80;
+    rxBit++;
+    return;
+  }
+  TIMSK2 = 0;                         // stop bit
+  if (level)
+  {
+    uint8_t c = rxByte;
+    if (c == '$') dollarMs = millis();
+    uint8_t next = (uint8_t)((gpsHead + 1) % GPS_BUF);
+    if (next != gpsTail) { gpsBuf[gpsHead] = c; gpsHead = next; }
+    else gpsOverrun = 1;
+  }
+  PCIFR = _BV(PCIF2);
+  PCMSK2 |= _BV(PCINT23);
+}
+
+ISR(PCINT0_vect)
+{
+  if (PINB & _BV(PB0))                // rising edge = start of the second
+  {
+    ppsMs = millis();
+    ppsCount++;
+  }
+}
+
+void gpsStart()
+{
+  pinMode(GPS_RX_PIN, INPUT_PULLUP);
+  pinMode(PPS_PIN, INPUT);
+  TCCR2A = _BV(WGM21);                // CTC
+  TCCR2B = _BV(CS21) | _BV(CS20);     // clk / 32
+  TIMSK2 = 0;
+  PCMSK2 = _BV(PCINT23);
+  PCMSK0 = _BV(PCINT0);
+  PCIFR = _BV(PCIF2) | _BV(PCIF0);
+  PCICR |= _BV(PCIE2) | _BV(PCIE0);
+}
+
+// What the GPS told us
+struct Gps
+{
+  uint8_t  data;        // NMEA sentences with a good checksum came in
+  uint8_t  fix;         // RMC status A
+  uint8_t  sats;        // GGA
+  uint8_t  quality;     // GGA fix quality
+  uint32_t utc;         // seconds of the day of the last fix
+  uint32_t date;        // ddmmyy
+  int32_t  lat;         // 1/1000 minute, north +
+  int32_t  lon;         // 1/1000 minute, east +
+  char     loc[7];      // 6 character locator from lat / lon ("" = none)
+  uint32_t lastData;    // millis() of the last good sentence
+  uint32_t lastFix;     // millis() of the last fix
+  uint16_t bad;         // sentences with a wrong checksum
+};
+Gps gps;
+
+// The clock: second 'secUtc' of the day started at millis() 'secMs'.
+bool     timeSet = false;
+uint32_t secUtc, secMs;
+bool     ppsUsed = false;
+#define HOLDOVER_MS 120000UL          // keep going on the Nano clock this long without a fix
+
+// TIME from the PC (no GPS): valid this long - the Nano clock drifts too much after that.
+#define MANUAL_MS   3600000UL
+bool     manualTime = false;
+uint32_t manualMs;
+
+bool timeValid()
+{
+  if (!timeSet) return false;
+  if (gps.lastFix && millis() - gps.lastFix < HOLDOVER_MS) return true;
+  return manualTime && millis() - manualMs < MANUAL_MS;
+}
+
+// ms of the UTC day now
+uint32_t utcMs()
+{
+  uint32_t t = secUtc * 1000UL + (millis() - secMs);
+  return t % 86400000UL;
+}
+
+// NMEA parser, one character at a time; a field is kept until the sentence checks out.
+char     nf[12];
+uint8_t  nfl, nfi, ncs, ncsRx, nstate, ntype;
+uint32_t nDollar;
+uint32_t pTime, pDate;
+int32_t  pLat, pLon;
+uint8_t  pValid, pSats, pQual;
+
+uint8_t hexVal(char c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return 0xFF;
+}
+
+// "ddmm.mmmm" / "dddmm.mmmm" as 1/1000 minute
+int32_t nmeaAngle(const char *f)
+{
+  uint32_t ip = 0, frac = 0;
+  uint8_t fd = 0;
+  bool dot = false;
+  for (; *f; f++)
+  {
+    if (*f == '.') { dot = true; continue; }
+    if (*f < '0' || *f > '9') break;
+    if (!dot) ip = ip * 10 + (uint8_t)(*f - '0');
+    else if (fd < 3) { frac = frac * 10 + (uint8_t)(*f - '0'); fd++; }
+  }
+  while (fd < 3) { frac *= 10; fd++; }
+  return (int32_t)((ip / 100) * 60000UL + (ip % 100) * 1000UL + frac);
+}
+
+void nmeaField()
+{
+  nf[nfl] = 0;
+  if (nfi == 0)
+  {
+    ntype = 0;
+    if (nfl >= 5 && !strcmp(nf + nfl - 3, "RMC")) ntype = 1;
+    if (nfl >= 5 && !strcmp(nf + nfl - 3, "GGA")) ntype = 2;
+    pValid = 0;
+  }
+  else if (ntype == 1)
+  {
+    switch (nfi)
+    {
+      case 1:
+        if (nfl >= 6)
+        {
+          uint8_t h = (nf[0] - '0') * 10 + (nf[1] - '0');
+          uint8_t m = (nf[2] - '0') * 10 + (nf[3] - '0');
+          uint8_t sc = (nf[4] - '0') * 10 + (nf[5] - '0');
+          pTime = h * 3600UL + m * 60UL + sc;
+          pValid = 1;
+        }
+        break;
+      case 2: if (nf[0] != 'A') pValid = 0; break;
+      case 3: pLat = nmeaAngle(nf); break;
+      case 4: if (nf[0] == 'S') pLat = -pLat; break;
+      case 5: pLon = nmeaAngle(nf); break;
+      case 6: if (nf[0] == 'W') pLon = -pLon; break;
+      case 9: pDate = 0; for (uint8_t k = 0; k < nfl && k < 6; k++) pDate = pDate * 10 + (nf[k] - '0'); break;
+    }
+  }
+  else if (ntype == 2)
+  {
+    if (nfi == 6) pQual = (uint8_t)atoi(nf);
+    if (nfi == 7) pSats = (uint8_t)atoi(nf);
+  }
+}
+
+void makeLocator(int32_t lat, int32_t lon, char *l)
+{
+  uint32_t x = (uint32_t)(lon + 180L * 60000L);
+  uint32_t y = (uint32_t)(lat + 90L * 60000L);
+  l[0] = 'A' + (char)(x / 1200000UL);
+  l[1] = 'A' + (char)(y / 600000UL);
+  l[2] = '0' + (char)((x % 1200000UL) / 120000UL);
+  l[3] = '0' + (char)((y % 600000UL) / 60000UL);
+  l[4] = 'A' + (char)((x % 120000UL) / 5000UL);
+  l[5] = 'A' + (char)((y % 60000UL) / 2500UL);
+  l[6] = 0;
+}
+
+void locatorChanged();
+
+void nmeaDone()
+{
+  gps.data = 1;
+  gps.lastData = millis();
+  if (ntype == 2) { gps.sats = pSats; gps.quality = pQual; return; }
+  if (ntype != 1) return;
+  if (!pValid) { gps.fix = 0; return; }
+  gps.fix = 1;
+  gps.lastFix = millis();
+  gps.utc = pTime;
+  gps.date = pDate;
+  gps.lat = pLat;
+  gps.lon = pLon;
+  // The RMC tells the time of the second that started at the last PPS edge (if a PPS came
+  // in shortly before this sentence), otherwise the sentence itself marks the second.
+  noInterrupts();
+  uint32_t pm = ppsMs;
+  uint8_t pc = ppsCount;
+  interrupts();
+  static uint8_t lastPc = 0;
+  ppsUsed = (pc != lastPc) && (nDollar - pm < 1000UL);
+  lastPc = pc;
+  secMs = ppsUsed ? pm : nDollar;
+  secUtc = pTime;
+  timeSet = true;
+  manualTime = false;
+  char l[7];
+  makeLocator(pLat, pLon, l);
+  if (strncmp(l, gps.loc, 4)) { memcpy(gps.loc, l, 7); locatorChanged(); }
+  else memcpy(gps.loc, l, 7);
+}
+
+void nmeaChar(char c)
+{
+  if (c == '$')
+  {
+    nstate = 1; ncs = 0; nfl = 0; nfi = 0; ntype = 0;
+    noInterrupts();
+    nDollar = dollarMs;
+    interrupts();
+    return;
+  }
+  switch (nstate)
+  {
+    case 1:
+      if (c == '*') { nmeaField(); nstate = 2; return; }
+      if (c == '\r' || c == '\n') { nstate = 0; return; }
+      ncs ^= (uint8_t)c;
+      if (c == ',') { nmeaField(); nfi++; nfl = 0; }
+      else if (nfl < sizeof(nf) - 1) nf[nfl++] = c;
+      return;
+    case 2:
+      ncsRx = (uint8_t)(hexVal(c) << 4);
+      nstate = 3;
+      return;
+    case 3:
+      ncsRx |= hexVal(c);
+      nstate = 0;
+      if (ncsRx == ncs) nmeaDone(); else gps.bad++;
+      return;
+  }
+}
+
+void gpsPoll()
+{
+  while (gpsTail != gpsHead)
+  {
+    char c = (char)gpsBuf[gpsTail];
+    gpsTail = (uint8_t)((gpsTail + 1) % GPS_BUF);
+    nmeaChar(c);
+  }
+  if (gpsOverrun) { gpsOverrun = 0; gpsOverruns++; }
 }
 
 // ---------------------------------------------------------------------------
@@ -406,6 +741,108 @@ bool planPll(uint64_t f, uint8_t n, uint8_t *regs, uint64_t *act)
   return true;
 }
 
+// The bytes keying has to write for tones 0..n-1: from the first one that differs up to
+// and including the LAST register of the block. The Si5351 takes new divider values over
+// only when that last register (P2[7:0]) is written - a change in an earlier byte alone is
+// ignored (seen with a correction where only P2[15:8] differed: stuck on mark).
+void setSpan(Plan &p, uint8_t n)
+{
+  uint8_t first = 8;
+  for (uint8_t t = 1; t < n; t++)
+    for (uint8_t k = 0; k < first; k++)
+      if (p.tone[t][k] != p.tone[0][k]) { first = k; break; }
+  p.first = first == 8 ? 0 : first;
+  p.count = first == 8 ? 0 : 8 - first;
+}
+
+// Best fraction b / c for x / y (0 <= x < y) with c <= FRAC_C: continued fraction, the
+// last convergent that fits or the semiconvergent after it, whichever is closer. x and y
+// are scaled below 2^31 first: 32 bit arithmetic (small, fast); the fraction is then
+// still known to 5e-10, far below 0.01 Hz on any output.
+__attribute__((noinline)) void bestFrac(uint64_t x64, uint64_t y64, uint32_t *pb, uint32_t *pc)
+{
+  while (y64 >= 0x80000000ULL) { x64 >>= 1; y64 >>= 1; }
+  uint32_t x = (uint32_t)x64, y = (uint32_t)y64;
+  uint32_t h0 = 0, k0 = 1, h1 = 1, k1 = 0, n = x, d = y;
+  while (d)
+  {
+    uint32_t q = n / d;
+    if (k1 && q > FRAC_C / k1 + 1) q = FRAC_C / k1 + 1;    // past the limit anyway
+    uint32_t k2 = q * k1 + k0;
+    if (k2 > FRAC_C)
+    {
+      uint32_t t = (FRAC_C - k0) / k1;
+      uint32_t hs = t * h1 + h0, ks = t * k1 + k0;
+      int64_t e1 = (int64_t)h1 * y - (int64_t)k1 * x;
+      int64_t es = (int64_t)hs * y - (int64_t)ks * x;
+      if (e1 < 0) e1 = -e1;
+      if (es < 0) es = -es;
+      if ((uint64_t)es * k1 < (uint64_t)e1 * ks) { h1 = hs; k1 = ks; }
+      break;
+    }
+    uint32_t h2 = q * h1 + h0;
+    h0 = h1; k0 = k1; h1 = h2; k1 = k2;
+    uint32_t rm = n - q * d;
+    n = d;
+    d = rm;
+  }
+  *pb = h1;
+  *pc = k1;
+}
+
+// WSPR tone frequencies are in 0.01 Hz / 512: the tone spacing 12000 / 8192 Hz is then exact.
+#define TONE_U     37500UL            // half a tone spacing = 375 / 512 Hz in these units
+
+// Tone fu (0.01 Hz / 512) as registers with the best a + b / c: from PLL A with R divider
+// 2^r, or (pllB) PLL B behind integer multisynth r. No 64 bit division (stack: this runs
+// deep), the integer part is found bit by bit.
+__attribute__((noinline)) bool planTone(uint64_t fu, uint8_t pllB, uint8_t r, uint8_t *regs)
+{
+  uint64_t num, den;
+  uint16_t lo, hi;
+  if (pllB)
+  {
+    num = fu * r;
+    den = xtalAct << 9;
+    lo = 15; hi = 90;
+    if ((num >> 9) < VCO_MIN || (num >> 9) > VCO_MAX) return false;
+  }
+  else
+  {
+    num = fpllA << 9;
+    den = fu << r;
+    lo = 8; hi = 2048;
+  }
+  uint16_t a = 0;
+  for (uint16_t bit = 2048; bit; bit >>= 1)
+    if ((uint64_t)(a | bit) * den <= num) a |= bit;
+  uint32_t b, c;
+  bestFrac(num - (uint64_t)a * den, den, &b, &c);
+  if (b >= c) { a++; b = 0; c = 1; }
+  if (a < lo || a > hi || (a == hi && b)) return false;
+  encodeDiv(regs, a, b, c, pllB ? 0 : r, 0);
+  return true;
+}
+
+// What tone t of a plan makes, 0.01 Hz: the divider read back from its registers.
+uint64_t toneAct(const Plan &p, uint8_t t)
+{
+  if (p.state != PS_RUN) return 0;
+  const uint8_t *r = p.tone[t];
+  uint64_t c = ((uint32_t)(r[5] & 0xF0) << 12) | ((uint16_t)r[0] << 8) | r[1];
+  uint64_t p1 = ((uint32_t)(r[2] & 0x03) << 16) | ((uint16_t)r[3] << 8) | r[4];
+  uint64_t p2 = ((uint32_t)(r[5] & 0x0F) << 16) | ((uint16_t)r[6] << 8) | r[7];
+  uint64_t d = (p1 + 512) * c + p2;          // (a + b / c) * 128 c
+  uint64_t m = 128 * c;
+  if (!c || !d) return 0;
+  if (p.pllB)
+  {
+    uint64_t q = d / m, rm = d % m;
+    return (xtalAct * q + xtalAct * rm / m) / p.rdiv;
+  }
+  return (fpllA * m / d) >> p.rdiv;
+}
+
 void setKeyPins(uint8_t i, uint8_t k)
 {
   digitalWrite(keyPin[i], k ? HIGH : LOW);
@@ -442,16 +879,21 @@ void applyKey(uint8_t i, uint8_t k)
   }
   else if (p.count)
   {
-    siWrite(p.base + p.first, (k ? p.mark : p.space) + p.first, p.count);
+    siWrite(p.base + p.first, p.tone[k ? T_MARK : T_SPACE] + p.first, p.count);
   }
   if (i2cErr) keyErrors++;
   else i2cErr = before;
   setKeyPins(i, k);
 }
 
+void wsprService(bool full);
+
 // The main loop's half of the keying: called often, also while waiting for serial / EEPROM.
-void service()
+// full = false while printing or saving: deep in the stack, so no tone planning then.
+void service(bool full = true)
 {
+  gpsPoll();
+  if (cfg.op == OP_WSPR) { wsprService(full); return; }
   for (uint8_t i = 0; i < NB; i++)
   {
     if (plan[i].state != PS_RUN || !run[i].active) continue;
@@ -464,17 +906,328 @@ void service()
   }
 }
 
+// ---------------------------------------------------------------------------
+//  WSPR
+// ---------------------------------------------------------------------------
+
+// sync vector, bit k = sync bit of symbol k
+const uint8_t wsprSync[21] PROGMEM = { 0x03, 0x71, 0xA4, 0x07, 0xA4, 0x40, 0xB3, 0x58, 0x58, 0x95, 0x34, 0x56, 0x04, 0xC9, 0xCD, 0xE2, 0xA0, 0x0C, 0x58, 0x63, 0x00 };
+
+uint8_t wsym[41];              // the 162 channel symbols (0..3), 2 bits each
+bool    wmsgOk = false;        // wsym holds a valid message
+bool    wmsgDirty = false;     // the locator changed: encode again between transmissions
+char    wlocUsed[5];           // the locator that is in wsym
+
+struct WRun
+{
+  uint8_t  state;              // 0 idle, 1 waiting for the start of the slot, 2 sending
+  uint8_t  sym;                // symbol on the air
+  uint8_t  hold;               // 0 = run, 1..4 = hold tone 0..3
+  uint8_t  force;              // send in the next slot whatever 'every' says
+  uint16_t slot;               // slot of the transmission
+  int16_t  offs;               // Hz offset of this transmission
+};
+WRun wrun[NB];
+uint16_t wsprSent = 0;
+
+uint32_t rngState = 0x12345678UL;
+uint32_t rnd()
+{
+  uint32_t x = rngState;
+  x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+  return rngState = x;
+}
+
+uint8_t wsymAt(uint8_t k)
+{
+  return (uint8_t)((wsym[k >> 2] >> ((k & 3) * 2)) & 3);
+}
+
+uint8_t wsprChar(char c)
+{
+  if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+  if (c >= 'A' && c <= 'Z') return (uint8_t)(c - 'A' + 10);
+  return 36;                   // space
+}
+
+// The call as the six positions of a type 1 message; false if it does not fit.
+bool callNorm(const char *in, char *c)
+{
+  uint8_t n = strlen(in);
+  if (n < 3 || n > 6) return false;
+  uint8_t k = 0;
+  bool d1 = in[1] >= '0' && in[1] <= '9', d2 = in[2] >= '0' && in[2] <= '9';
+  if (!d2 && d1) { if (n > 5) return false; c[k++] = ' '; }
+  for (uint8_t j = 0; j < n; j++) c[k++] = in[j];
+  while (k < 6) c[k++] = ' ';
+  for (uint8_t j = 0; j < 6; j++)
+  {
+    char x = c[j];
+    bool dig = x >= '0' && x <= '9', let = x >= 'A' && x <= 'Z', sp = x == ' ';
+    if (j == 0 && !(dig || let || sp)) return false;
+    if (j == 1 && !(dig || let)) return false;
+    if (j == 2 && !dig) return false;
+    if (j >= 3 && !(let || sp)) return false;
+  }
+  return true;
+}
+
+bool locOk(const char *l)
+{
+  return l[0] >= 'A' && l[0] <= 'R' && l[1] >= 'A' && l[1] <= 'R' &&
+         l[2] >= '0' && l[2] <= '9' && l[3] >= '0' && l[3] <= '9';
+}
+
+bool dbmOk(int32_t d)
+{
+  uint8_t r = (uint8_t)(d % 10);
+  return d >= 0 && d <= 60 && (r == 0 || r == 3 || r == 7);
+}
+
+// The locator for the message: from the GPS when wanted and known, else the fixed one.
+const char *wsprLocator()
+{
+  if (cfg.locGps && gps.loc[0]) return gps.loc;
+  return cfg.loc;
+}
+
+// Encodes call, locator and power into wsym (type 1 message).
+bool wsprEncode()
+{
+  char c[6];
+  const char *l = wsprLocator();
+  wmsgOk = false;
+  wmsgDirty = false;
+  if (!callNorm(cfg.call, c) || !locOk(l) || !dbmOk(cfg.dbm)) return false;
+  memcpy(wlocUsed, l, 4);
+  wlocUsed[4] = 0;
+
+  uint32_t n = wsprChar(c[0]);
+  n = n * 36 + wsprChar(c[1]);
+  n = n * 10 + wsprChar(c[2]);
+  for (uint8_t k = 3; k < 6; k++) n = n * 27 + wsprChar(c[k]) - 10;
+  uint32_t m = (179UL - 10UL * (uint8_t)(l[0] - 'A') - (uint8_t)(l[2] - '0')) * 180UL +
+               10UL * (uint8_t)(l[1] - 'A') + (uint8_t)(l[3] - '0');
+  m = m * 128 + cfg.dbm + 64;
+
+  // convolutional code K = 32, rate 1/2 over 50 bits + 31 zero bits = 162 bits
+  uint8_t cb[21];
+  memset(cb, 0, sizeof(cb));
+  uint32_t reg = 0;
+  uint8_t o = 0;
+  for (uint8_t k = 0; k < 81; k++)
+  {
+    uint8_t bit = 0;
+    if (k < 28) bit = (uint8_t)((n >> (27 - k)) & 1);
+    else if (k < 50) bit = (uint8_t)((m >> (49 - k)) & 1);
+    reg = (reg << 1) | bit;
+    if (__builtin_parityl(reg & 0xF2D05351UL)) cb[o >> 3] |= (uint8_t)(1 << (o & 7));
+    o++;
+    if (__builtin_parityl(reg & 0xE4613C47UL)) cb[o >> 3] |= (uint8_t)(1 << (o & 7));
+    o++;
+  }
+  // interleave (bit reversed index) and merge with the sync vector
+  memset(wsym, 0, sizeof(wsym));
+  uint8_t pi = 0;
+  for (uint16_t i = 0; i < 256 && pi < 162; i++)
+  {
+    uint8_t j = 0, x = (uint8_t)i;
+    for (uint8_t b = 0; b < 8; b++) { j = (uint8_t)((j << 1) | (x & 1)); x >>= 1; }
+    if (j >= 162) continue;
+    uint8_t data = (cb[pi >> 3] >> (pi & 7)) & 1;
+    pi++;
+    uint8_t sy = (uint8_t)(((pgm_read_byte(&wsprSync[j >> 3]) >> (j & 7)) & 1) | (data << 1));
+    wsym[j >> 2] |= (uint8_t)(sy << ((j & 3) * 2));
+  }
+  wmsgOk = true;
+  return true;
+}
+
+void locatorChanged()
+{
+  if (cfg.locGps) wmsgDirty = true;
+}
+
+// The four tones of beacon i with an offset in Hz into p.tone[0..3].
+bool wsprTones(uint8_t i, int16_t offs)
+{
+  Plan &p = plan[i];
+  int64_t fc = ((int64_t)cfg.w[i].freq * 100 + (int32_t)offs * 100) * 512;
+  for (uint8_t t = 0; t < 4; t++)
+  {
+    uint64_t fu = (uint64_t)(fc + (int32_t)(2 * t - 3) * (int32_t)TONE_U);
+    if (!planTone(fu, p.pllB, p.rdiv, p.tone[t])) return false;
+    gpsPoll();
+  }
+  setSpan(p, 4);
+  return true;
+}
+
+void applyTone(uint8_t i, uint8_t t)
+{
+  Plan &p = plan[i];
+  uint8_t before = i2cErr;
+  i2cErr = 0;
+  if (p.count) siWrite(p.base + p.first, p.tone[t] + p.first, p.count);
+  if (i2cErr) keyErrors++;
+  else i2cErr = before;
+}
+
+void wsprOutput(uint8_t i, bool on)
+{
+  if (on) oeShadow &= ~(1 << i); else oeShadow |= (1 << i);
+  siWrite1(R_OE, oeShadow);
+  setKeyPins(i, on);
+}
+
+void wsprStop(uint8_t i)
+{
+  wrun[i].state = 0;
+  wsprOutput(i, false);
+}
+
+// Holds tone t (0..3) for measuring, or back to the schedule (t = 0xFF).
+void wsprHold(uint8_t i, uint8_t t)
+{
+  WRun &w = wrun[i];
+  w.state = 0;
+  if (t == 0xFF)
+  {
+    w.hold = 0;
+    wsprOutput(i, false);
+    return;
+  }
+  if (w.offs) { w.offs = 0; wsprTones(i, 0); }
+  w.hold = (uint8_t)(t + 1);
+  applyTone(i, t);
+  wsprOutput(i, true);
+}
+
+// Plans the WSPR beacon on output i; the output stays off until its slot comes.
+void setupWspr(uint8_t i)
+{
+  Plan &p = plan[i];
+  WsprCfg &w = cfg.w[i];
+  if (!w.enable) return;
+  if (!deviceFound) { p.state = PS_NODEV; return; }
+  uint64_t fc = (uint64_t)w.freq * 100;
+  uint64_t span = (uint64_t)w.spread * 100 + 300;
+  if (fc < FOUT_MIN + span || fc + span > FOUT_MAX) { p.state = PS_FREQ; return; }
+  uint64_t fhi = fc + span, flo = fc - span;
+  uint8_t ctrl = 0x0C | (cfg.b[i].drive & 3);
+  wrun[i].offs = 0;
+
+  if (fhi * 8 <= fpllA)
+  {
+    uint8_t rdiv = 0;
+    while (rdiv < 7 && fpllA / (flo << rdiv) > 2047) rdiv++;
+    p.rdiv = rdiv;
+    p.base = R_MS0 + 8 * i;
+    if (!wsprTones(i, 0)) { p.state = PS_FREQ; return; }
+    siWrite(p.base, p.tone[0], 8);
+    siWrite1(R_CLK_CTRL + i, ctrl);
+  }
+  else
+  {
+    for (uint8_t j = 0; j < NB; j++)
+      if (j != i && plan[j].state == PS_RUN && plan[j].pllB) { p.state = PS_PLLB; return; }
+    p.pllB = 1;
+    p.base = R_PLLB;
+    p.rdiv = 6;
+    if (!wsprTones(i, 0))
+    {
+      p.rdiv = 4;
+      if (!wsprTones(i, 0)) { p.pllB = 0; p.state = PS_FREQ; return; }
+    }
+    uint8_t ms[8];
+    encodeDiv(ms, p.rdiv, 0, 1, 0, p.rdiv == 4);
+    siWrite(R_MS0 + 8 * i, ms, 8);
+    siWrite(R_PLLB, p.tone[0], 8);
+    siWrite1(R_CLK_CTRL + i, ctrl | 0x40 | 0x20);
+    siWrite1(R_PLL_RST, 0x80);
+  }
+  p.state = PS_RUN;
+}
+
+// The schedule: called from service().
+void wsprService(bool full)
+{
+  if (!timeSet) return;
+  uint32_t now = utcMs();
+  uint16_t slot = (uint16_t)(now / 120000UL);
+  uint32_t within = now % 120000UL;
+
+  bool busy = false;
+  for (uint8_t i = 0; i < NB; i++)
+  {
+    Plan &p = plan[i];
+    WRun &w = wrun[i];
+    if (p.state != PS_RUN || w.hold) continue;
+    if (w.state == 2)
+    {
+      if (slot != w.slot || within < 1000 || within - 1000 >= 110592UL) { wsprStop(i); wsprSent++; continue; }
+      uint8_t sym = (uint8_t)((within - 1000) * 3UL / 2048UL);
+      if (sym > w.sym && sym < 162) { w.sym = sym; applyTone(i, wsymAt(sym)); }
+      busy = true;
+      continue;
+    }
+    if (w.state == 1)
+    {
+      if (slot != w.slot) { wsprStop(i); continue; }
+      if (within >= 1000)
+      {
+        w.state = 2;
+        w.sym = 0;
+        applyTone(i, wsymAt(0));
+        wsprOutput(i, true);
+      }
+      busy = true;
+      continue;
+    }
+    if (!full) continue;               // the slot start is checked again next time
+    if (within < 900 && w.slot != slot && wmsgOk && timeValid())
+    {
+      uint8_t every = cfg.w[i].every ? cfg.w[i].every : 1;
+      w.slot = slot;                    // decided for this slot
+      if (w.force || rnd() % every == 0)
+      {
+        w.force = 0;
+        int16_t offs = 0;
+        uint8_t sp = cfg.w[i].spread;
+        if (sp) offs = (int16_t)(rnd() % (2U * sp + 1)) - sp;
+        if (offs != w.offs) { w.offs = offs; wsprTones(i, offs); }
+        w.state = 1;
+        w.sym = 0;
+        setKeyPins(i, 1);               // key / PTT pin up to 1 s before the RF
+        busy = true;
+      }
+    }
+  }
+  if (wmsgDirty && !busy && full) wsprEncode();
+}
+
 // Plans beacon i, writes it to the chip and starts it.
+void setupCw(uint8_t i);
+
 void setupBeacon(uint8_t i)
 {
   stopRun(i);
   Plan &p = plan[i];
-  BeaconCfg &b = cfg.b[i];
   p.state = PS_OFF;
   p.pllB = 0;
   p.count = 0;
-  p.markAct = p.spaceAct = 0;
   outputOff(i);
+  wrun[i].state = 0;
+  wrun[i].hold = 0;
+  wrun[i].slot = 0xFFFF;
+  if (cfg.op == OP_WSPR) setupWspr(i); else setupCw(i);
+}
+
+// The CW part of setupBeacon (own function: its locals are not on the stack for WSPR).
+__attribute__((noinline)) void setupCw(uint8_t i)
+{
+  Plan &p = plan[i];
+  BeaconCfg &b = cfg.b[i];
   if (!b.enable) return;
   if (!deviceFound) { p.state = PS_NODEV; return; }
 
@@ -486,19 +1239,21 @@ void setupBeacon(uint8_t i)
   }
   uint64_t fm = b.freq, fs = (uint64_t)sp;
   uint64_t fhi = fm > fs ? fm : fs, flo = fm > fs ? fs : fm;
+  uint64_t act;
   uint8_t ctrl = 0x0C | (b.drive & 3);     // own multisynth, powered up, PLL A, fractional
 
   if (fhi * 8 <= fpllA)
   {
     uint8_t rdiv = 0;
     while (rdiv < 7 && fpllA / (flo << rdiv) > 2047) rdiv++;
-    if (!planMs(fm, rdiv, p.mark, &p.markAct) || !planMs(fs, rdiv, p.space, &p.spaceAct))
+    p.rdiv = rdiv;
+    if (!planMs(fm, rdiv, p.tone[T_MARK], &act) || !planMs(fs, rdiv, p.tone[T_SPACE], &act))
     {
       p.state = PS_FREQ;
       return;
     }
     p.base = R_MS0 + 8 * i;
-    siWrite(p.base, p.mark, 8);
+    siWrite(p.base, p.tone[T_MARK], 8);
     siWrite1(R_CLK_CTRL + i, ctrl);
   }
   else
@@ -506,10 +1261,10 @@ void setupBeacon(uint8_t i)
     for (uint8_t j = 0; j < NB; j++)
       if (j != i && plan[j].state == PS_RUN && plan[j].pllB) { p.state = PS_PLLB; return; }
     uint8_t n = 6;
-    if (!planPll(fm, 6, p.mark, &p.markAct) || !planPll(fs, 6, p.space, &p.spaceAct))
+    if (!planPll(fm, 6, p.tone[T_MARK], &act) || !planPll(fs, 6, p.tone[T_SPACE], &act))
     {
       n = 4;
-      if (!planPll(fm, 4, p.mark, &p.markAct) || !planPll(fs, 4, p.space, &p.spaceAct))
+      if (!planPll(fm, 4, p.tone[T_MARK], &act) || !planPll(fs, 4, p.tone[T_SPACE], &act))
       {
         p.state = PS_FREQ;
         return;
@@ -519,8 +1274,9 @@ void setupBeacon(uint8_t i)
     encodeDiv(ms, n, 0, 1, 0, n == 4);
     siWrite(R_MS0 + 8 * i, ms, 8);
     p.pllB = 1;
+    p.rdiv = n;
     p.base = R_PLLB;
-    siWrite(R_PLLB, p.mark, 8);
+    siWrite(R_PLLB, p.tone[T_MARK], 8);
     siWrite1(R_CLK_CTRL + i, ctrl | 0x40 | 0x20);   // integer multisynth, PLL B
     siWrite1(R_PLL_RST, 0x80);
   }
@@ -529,11 +1285,7 @@ void setupBeacon(uint8_t i)
   // the LAST register of the block. The Si5351 takes new divider values over only when
   // that last register (P2[7:0]) is written - a change in an earlier byte alone is
   // ignored (seen with a correction where only P2[15:8] differed: stuck on mark).
-  uint8_t first = 8;
-  for (uint8_t k = 0; k < 8; k++)
-    if (p.mark[k] != p.space[k]) { first = k; break; }
-  p.first = first == 8 ? 0 : first;
-  p.count = first == 8 ? 0 : 8 - first;
+  setSpan(p, 2);
 
   oeShadow &= ~(1 << i);
   siWrite1(R_OE, oeShadow);
@@ -599,7 +1351,7 @@ class KeyedSerial : public Print
 public:
   size_t write(uint8_t c)
   {
-    while (Serial.availableForWrite() == 0) service();
+    while (Serial.availableForWrite() == 0) service(false);
     return Serial.write(c);
   }
 };
@@ -669,6 +1421,23 @@ uint8_t crc8(const uint8_t *p, uint16_t n)
   return crc;
 }
 
+// The part that came with layout 2 (WSPR).
+void wsprDefaults()
+{
+  cfg.op = OP_CW;
+  strcpy_P(cfg.call, PSTR("NOCALL"));
+  strcpy_P(cfg.loc, PSTR("JO22"));
+  cfg.dbm = 10;
+  cfg.locGps = 1;
+  for (uint8_t i = 0; i < NB; i++)
+  {
+    cfg.w[i].freq = 14097100UL;      // 20 m, dial 14.0956 MHz + 1500 Hz
+    cfg.w[i].enable = 0;
+    cfg.w[i].every = 5;
+    cfg.w[i].spread = 0;
+  }
+}
+
 void cfgDefaults()
 {
   memset(&cfg, 0, sizeof(cfg));
@@ -688,16 +1457,33 @@ void cfgDefaults()
     b.pause = 3;
     strcpy_P(b.text, PSTR("VVV DE NOCALL"));
   }
+  wsprDefaults();
 }
 
 // Reads the EEPROM into cfg; false (and defaults) when there is nothing valid.
 bool cfgLoad()
 {
   for (uint16_t i = 0; i < sizeof(Config); i++) ((uint8_t *)&cfg)[i] = EEPROM.read(CFG_ADDR + i);
+  bool good = false;
   if (cfg.magic == CFG_MAGIC && cfg.layout == CFG_LAYOUT &&
-      crc8((const uint8_t *)&cfg, sizeof(Config) - 1) == cfg.crc)
+      crc8((const uint8_t *)&cfg, sizeof(Config) - 1) == cfg.crc) good = true;
+  else if (cfg.magic == CFG_MAGIC && cfg.layout == 1)
+  {
+    // layout 1 (firmware 1.0.x): the CW part is the same, its crc sat where 'op' is now
+    const uint16_t n1 = offsetof(Config, op);
+    if (crc8((const uint8_t *)&cfg, n1) == ((const uint8_t *)&cfg)[n1])
+    {
+      wsprDefaults();
+      cfg.layout = CFG_LAYOUT;
+      good = true;
+    }
+  }
+  if (good)
   {
     for (uint8_t i = 0; i < NB; i++) cfg.b[i].text[TEXT_MAX] = 0;
+    cfg.call[CALL_MAX] = 0;
+    cfg.loc[6] = 0;
+    if (cfg.op > OP_WSPR) cfg.op = OP_CW;
     return true;
   }
   cfgDefaults();
@@ -712,7 +1498,7 @@ void cfgSave()
   {
     uint8_t v = ((const uint8_t *)&cfg)[i];
     if (EEPROM.read(CFG_ADDR + i) != v) EEPROM.write(CFG_ADDR + i, v);
-    service();
+    service(false);
   }
 }
 
@@ -770,8 +1556,60 @@ void printBeacon(uint8_t i)
   out.print(i);            out.print(' ');
   out.print(p.state);      out.print(' ');
   out.print(p.pllB);       out.print(' ');
-  printU64(p.markAct);     out.print(' ');
-  printU64(p.spaceAct);    out.println();
+  bool w = cfg.op == OP_WSPR;
+  printU64(toneAct(p, w ? 0 : T_MARK));   out.print(' ');
+  printU64(toneAct(p, w ? 3 : T_SPACE));  out.println();
+}
+
+void printWspr(uint8_t i)
+{
+  WsprCfg &w = cfg.w[i];
+  out.print(F("WSPR "));
+  out.print(i);            out.print(' ');
+  out.print(w.enable);     out.print(' ');
+  out.print(w.freq);       out.print(' ');
+  out.print(w.every);      out.print(' ');
+  out.println(w.spread);
+}
+
+void printWmsg()
+{
+  out.print(F("WMSG "));
+  out.print(cfg.call);     out.print(' ');
+  out.print(cfg.loc);      out.print(' ');
+  out.print(cfg.dbm);      out.print(' ');
+  out.print(cfg.locGps);   out.print(' ');
+  out.print(wmsgOk ? 1 : 0); out.print(' ');
+  out.println(wmsgOk ? wlocUsed : "-");
+}
+
+void print2(uint8_t v)
+{
+  if (v < 10) out.print('0');
+  out.print(v);
+}
+
+void printGps()
+{
+  out.print(F("GPS "));
+  out.print(gps.data && millis() - gps.lastData < 3000 ? 1 : 0);    out.print(' ');
+  out.print(gps.fix && millis() - gps.lastFix < 3000 ? 1 : 0);      out.print(' ');
+  out.print(gps.sats);     out.print(' ');
+  if (timeSet)
+  {
+    uint32_t t = utcMs() / 1000;
+    print2((uint8_t)(t / 3600)); print2((uint8_t)(t / 60 % 60)); print2((uint8_t)(t % 60));
+  }
+  else out.print('-');
+  out.print(' ');
+  out.print(gps.date);     out.print(' ');
+  out.print(gps.lat);      out.print(' ');
+  out.print(gps.lon);      out.print(' ');
+  out.print(gps.loc[0] ? gps.loc : "-"); out.print(' ');
+  out.print(ppsUsed && millis() - ppsMs < 3000 ? 1 : 0);           out.print(' ');
+  out.print(timeValid() ? 1 : 0); out.print(' ');
+  out.print(gps.bad);      out.print(' ');
+  out.println(gpsOverruns);
 }
 
 void printConfig()
@@ -782,6 +1620,10 @@ void printConfig()
   out.print(cfg.corr);     out.print(' ');
   out.print(pllMult);      out.print(' ');
   printU64(fpllA);         out.println();
+  out.print(F("MODE "));
+  out.println(cfg.op == OP_WSPR ? F("WSPR") : F("CW"));
+  printWmsg();
+  for (uint8_t i = 0; i < NB; i++) printWspr(i);
   for (uint8_t i = 0; i < NB; i++) printBeacon(i);
 }
 
@@ -805,6 +1647,26 @@ void printStatus()
     out.print(r.key);              out.print(' ');
     out.print(r.stage);            out.print(' ');
     out.println(r.pos);
+  }
+  printGps();
+  if (cfg.op == OP_WSPR)
+  {
+    // WRUN i planState state(0 idle,1 waiting,2 sending) hold sym offsetHz secondsToNextSlot sent
+    uint32_t next = 0;
+    if (timeSet) next = (120000UL - utcMs() % 120000UL) / 1000UL;
+    for (uint8_t i = 0; i < NB; i++)
+    {
+      WRun &w = wrun[i];
+      out.print(F("WRUN "));
+      out.print(i);                  out.print(' ');
+      out.print(plan[i].state);      out.print(' ');
+      out.print(w.state);            out.print(' ');
+      out.print(w.hold);             out.print(' ');
+      out.print(w.sym);              out.print(' ');
+      out.print(w.offs);             out.print(' ');
+      out.print(next);               out.print(' ');
+      out.println(wsprSent);
+    }
   }
 }
 
@@ -832,6 +1694,47 @@ void cmdText(char *s)
   cfg.b[i].text[n] = 0;
   if (plan[i].state == PS_RUN) startRun(i);
   ok();
+}
+
+// "TEXT n " + text: the text goes straight into the beacon text, character by character
+// (no 200 character line buffer - RAM). A bad character empties the text and gives ERR.
+int8_t  textTo = -1;
+uint8_t textN;
+uint8_t textErr;               // 0, 1 = CHAR, 2 = LONG
+
+bool isSep(char c) { return c == ' ' || c == '\t' || c == ','; }
+
+void textStart()
+{
+  char t0 = line[0] & 0xDF, t1 = line[1] & 0xDF, t2 = line[2] & 0xDF, t3 = line[3] & 0xDF;
+  if (t0 != 'T' || t1 != 'E' || t2 != 'X' || t3 != 'T' || !isSep(line[4]) ||
+      line[5] < '0' || line[5] >= '0' + NB || !isSep(line[6])) return;
+  textTo = (int8_t)(line[5] - '0');
+  textN = 0;
+  textErr = 0;
+  stopRun((uint8_t)textTo);
+  lineLen = 0;
+}
+
+void textChar(char c)
+{
+  uint8_t i = (uint8_t)textTo;
+  char *t = cfg.b[i].text;
+  if (c != '\r' && c != '\n')
+  {
+    if (c >= 'a' && c <= 'z') c -= 32;
+    if (textN >= TEXT_MAX) textErr = 2;
+    else if (!textCharOk(c)) { if (!textErr) textErr = 1; }
+    else if (!textErr) t[textN++] = c;
+    return;
+  }
+  textTo = -1;
+  if (textErr) textN = 0;
+  t[textN] = 0;
+  if (plan[i].state == PS_RUN && cfg.op == OP_CW) startRun(i);
+  if (textErr == 1) err(F("CHAR"));
+  else if (textErr == 2) err(F("LONG"));
+  else ok();
 }
 
 void handleLine(char *s)
@@ -872,7 +1775,11 @@ void handleLine(char *s)
     out.println(F("# BCN n on mode(0=FSK,1=OOK) freq shift drive(0..3) wpm carrierS pauseS"));
     out.println(F("#     freq and shift in 0.01 Hz, n = 0..2 (CLK0..CLK2)"));
     out.println(F("# TEXT n text   (<AR> = prosign)"));
-    out.println(F("# KEY n 0=run,1=hold mark,2=hold space"));
+    out.println(F("# KEY n 0=run,1=hold mark,2=hold space (CW)"));
+    out.println(F("# KEY n 0=run,1..4=hold tone 0..3,5=send next slot (WSPR)"));
+    out.println(F("# MODE CW|WSPR   WSPR n on freqHz every spreadHz"));
+    out.println(F("# WMSG call locator dBm locFromGps(0/1)   WSYM?   GPS?"));
+    out.println(F("# TIME hhmmss[.sss] (UTC, without GPS: valid 1 hour)   MEM?"));
     ok();
   }
   else if (!strcmp(cmd, "CFG?") || !strcmp(cmd, "CFG"))
@@ -923,14 +1830,116 @@ void handleLine(char *s)
   }
   else if (!strcmp(cmd, "KEY"))
   {
-    if (!needArgs(2) || !argBeacon(1, &i) || !argNum(2, 0, 2, &v)) return;
+    if (!needArgs(2) || !argBeacon(1, &i) || !argNum(2, 0, cfg.op == OP_WSPR ? 5 : 2, &v)) return;
     if (plan[i].state != PS_RUN) { err(F("OFF")); return; }
+    if (cfg.op == OP_WSPR)
+    {
+      if (v == 5) { wsprHold(i, 0xFF); wrun[i].force = 1; }
+      else wsprHold(i, v ? (uint8_t)(v - 1) : 0xFF);
+      ok();
+      return;
+    }
     if (v == 0)
     {
       run[i].hold = 0;
       startRun(i);
     }
     else run[i].hold = (uint8_t)v;
+    ok();
+  }
+  else if (!strcmp(cmd, "MODE"))
+  {
+    if (!needArgs(1)) return;
+    uint8_t op;
+    if (!strcmp(tok[1], "CW") || !strcmp(tok[1], "0")) op = OP_CW;
+    else if (!strcmp(tok[1], "WSPR") || !strcmp(tok[1], "1")) op = OP_WSPR;
+    else { err(F("VALUE")); return; }
+    cfg.op = op;
+    i2cErr = 0;
+    setupAll();
+    if (i2cErr) err(F("I2C")); else ok();
+  }
+  else if (!strcmp(cmd, "WSPR"))
+  {
+    uint64_t f;
+    int32_t en, every, spread;
+    if (!needArgs(5) || !argBeacon(1, &i) || !argNum(2, 0, 1, &en)) return;
+    if (!parseU64(tok[3], &f) || f < 8000 || f > 200000000ULL) { err(F("VALUE")); return; }
+    if (!argNum(4, 1, 99, &every) || !argNum(5, 0, 100, &spread)) return;
+    WsprCfg &w = cfg.w[i];
+    w.enable = (uint8_t)en;
+    w.freq = (uint32_t)f;
+    w.every = (uint8_t)every;
+    w.spread = (uint8_t)spread;
+    i2cErr = 0;
+    if (cfg.op == OP_WSPR) setupBeacon(i);
+    printWspr(i);
+    printBeacon(i);
+    if (i2cErr) err(F("I2C")); else ok();
+  }
+  else if (!strcmp(cmd, "WMSG"))
+  {
+    char c[6];
+    int32_t d, g;
+    if (!needArgs(4)) return;
+    if (strlen(tok[1]) > CALL_MAX || !callNorm(tok[1], c)) { err(F("CALL")); return; }
+    uint8_t ll = strlen(tok[2]);
+    if ((ll != 4 && ll != 6) || !locOk(tok[2])) { err(F("LOC")); return; }
+    if (!argNum(3, 0, 60, &d)) return;
+    if (!dbmOk(d)) { err(F("DBM")); return; }
+    if (!argNum(4, 0, 1, &g)) return;
+    for (uint8_t k = 0; k < NB; k++) if (wrun[k].state) wsprStop(k);
+    strcpy(cfg.call, tok[1]);
+    strcpy(cfg.loc, tok[2]);
+    cfg.dbm = (uint8_t)d;
+    cfg.locGps = (uint8_t)g;
+    wsprEncode();
+    printWmsg();
+    ok();
+  }
+  else if (!strcmp(cmd, "WSYM?") || !strcmp(cmd, "WSYM"))
+  {
+    out.print(F("WSYM "));
+    if (!wmsgOk) out.print('-');
+    else for (uint8_t k = 0; k < 162; k++) out.print((char)('0' + wsymAt(k)));
+    out.println();
+    ok();
+  }
+  else if (!strcmp(cmd, "GPS?") || !strcmp(cmd, "GPS"))
+  {
+    printGps();
+    ok();
+  }
+  else if (!strcmp(cmd, "TIME"))
+  {
+    // TIME hhmmss[.sss] UTC from the PC, for a beacon without GPS (valid 1 hour)
+    if (!needArgs(1)) return;
+    const char *t = tok[1];
+    uint8_t n = 0;
+    while (t[n] >= '0' && t[n] <= '9') n++;
+    if (n != 6) { err(F("VALUE")); return; }
+    uint8_t h = (t[0] - '0') * 10 + (t[1] - '0');
+    uint8_t m = (t[2] - '0') * 10 + (t[3] - '0');
+    uint8_t sc = (t[4] - '0') * 10 + (t[5] - '0');
+    if (h > 23 || m > 59 || sc > 59) { err(F("VALUE")); return; }
+    uint16_t ms = 0;
+    if (t[6] == '.')
+      for (uint8_t k = 7, d = 100; k < 10 && t[k] >= '0' && t[k] <= '9'; k++, d /= 10) ms += (t[k] - '0') * d;
+    if (gps.lastFix && millis() - gps.lastFix < HOLDOVER_MS) { err(F("GPS")); return; }
+    secUtc = h * 3600UL + m * 60UL + sc;
+    secMs = millis() - ms;
+    timeSet = true;
+    manualTime = true;
+    manualMs = millis();
+    ok();
+  }
+  else if (!strcmp(cmd, "MEM?") || !strcmp(cmd, "MEM"))
+  {
+    uint8_t here;
+    out.print(F("MEM "));
+    out.print((uint16_t)(&here - &__bss_end));
+    out.print(' ');
+    out.println(stackUntouched());
     ok();
   }
   else if (!strcmp(cmd, "RD"))
@@ -952,6 +1961,7 @@ void handleLine(char *s)
   else if (!strcmp(cmd, "LOAD"))
   {
     bool stored = cfgLoad();
+    wsprEncode();
     i2cErr = 0;
     chipInit();
     setupAll();
@@ -960,6 +1970,7 @@ void handleLine(char *s)
   else if (!strcmp(cmd, "DEFAULTS"))
   {
     cfgDefaults();
+    wsprEncode();
     chipInit();
     setupAll();
     ok();
@@ -974,6 +1985,7 @@ void handleLine(char *s)
 
 void setup()
 {
+  paintStack();
   pinMode(LED_PIN, OUTPUT);
   for (uint8_t i = 0; i < NB; i++) pinMode(keyPin[i], OUTPUT);
   Serial.begin(38400);
@@ -982,9 +1994,13 @@ void setup()
   Wire.setWireTimeout(25000, true);     // a stuck bus must not hang the beacon
 
   cfgLoad();
+  wsprEncode();
+  rngState ^= ((uint32_t)analogRead(A0) << 16) ^ ((uint32_t)analogRead(A1) << 8) ^ analogRead(A2) ^ micros();
+  if (!rngState) rngState = 1;
   chipInit();
   setupAll();
   timerStart();
+  gpsStart();
 
   out.print(F("READY " FW_NAME " " FW_VERSION " "));
   out.println(deviceFound ? 1 : 0);
@@ -1010,6 +2026,12 @@ void loop()
   while (Serial.available())
   {
     char ch = (char)Serial.read();
+    if (textTo >= 0)
+    {
+      textChar(ch);
+      service();
+      continue;
+    }
     if (ch == '\r' || ch == '\n')
     {
       if (lineLen || lineLong)
@@ -1021,7 +2043,11 @@ void loop()
         lineLong = false;
       }
     }
-    else if (lineLen < LINE_MAX) line[lineLen++] = ch;
+    else if (lineLen < LINE_MAX)
+    {
+      line[lineLen++] = ch;
+      if (lineLen == 7) textStart();
+    }
     else lineLong = true;
     service();
   }

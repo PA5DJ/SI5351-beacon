@@ -42,7 +42,7 @@ set "AR=%AVRBIN%\avr-gcc-ar.exe"
 set "OBJCOPY=%AVRBIN%\avr-objcopy.exe"
 set "SIZE=%AVRBIN%\avr-size.exe"
 
-set "DEFS=-mmcu=%MCU% -DF_CPU=16000000L -DARDUINO=10819 -DARDUINO_AVR_NANO -DARDUINO_ARCH_AVR"
+set "DEFS=-mmcu=%MCU% -DF_CPU=16000000L -DARDUINO=10819 -DARDUINO_AVR_NANO -DARDUINO_ARCH_AVR -DBUFFER_LENGTH=10 -DTWI_BUFFER_LENGTH=10 -DSERIAL_TX_BUFFER_SIZE=16"
 set "INCS=-I"%CORE%" -I"%VARIANT%" -I"%WIRE%" -I"%WIRE%\utility" -I"%EEPROMLIB%""
 set "CFLAGS=-c -g -Os -w -std=gnu11 -ffunction-sections -fdata-sections -flto -fno-fat-lto-objects %DEFS% %INCS%"
 set "CXXFLAGS=-c -g -Os -w -std=gnu++11 -fpermissive -fno-exceptions -ffunction-sections -fdata-sections -fno-threadsafe-statics -Wno-error=narrowing -flto %DEFS% %INCS%"

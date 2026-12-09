@@ -26,7 +26,9 @@
 #include <inttypes.h>
 #include "Stream.h"
 
+#ifndef BUFFER_LENGTH   // SI5351 Beacon: set to 10 by build_firmware.bat (saves RAM)
 #define BUFFER_LENGTH 32
+#endif
 
 // WIRE_HAS_END means Wire has end()
 #define WIRE_HAS_END 1

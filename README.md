@@ -1,5 +1,7 @@
 # SI5351 Beacon
 
+Built by **Björn Pasteuning PA5DJ** - [www.ham4life.com](https://www.ham4life.com) - [www.pa5dj.nl](https://www.pa5dj.nl)
+
 Up to **three CW beacons** on the outputs of a **Si5351A** clock generator, driven by an **Arduino Nano**.
 Set them up from Windows once; the Nano keeps the settings in its EEPROM and beacons **stand-alone** from then
 on - the PC is only needed to configure it.
@@ -19,6 +21,16 @@ on - the PC is only needed to configure it.
 - **Firmware flasher built in:** *Beacon > Flash firmware to a Nano...* - old and new (Optiboot) bootloader,
   with verify. No Arduino IDE or avrdude needed; the beacon settings in the EEPROM are kept.
 - **Live display** of what each beacon is sending, profiles on the PC, and a terminal for the raw protocol.
+
+## ESP32 version
+
+There is also an **ESP32 version** (ESP32 DevKit) in its own repository,
+**[SI5351-beacon-ESP32](https://github.com/PA5DJ/SI5351-beacon-ESP32)** (manual with screenshots and examples there).
+It is set up from a **web page** with live view instead of the Windows program: per output a **sequence** of up to
+16 steps, each **CW or WSPR** on its own frequency with its own **filter output** (PCF8574 / MCP23017 relay board),
+WiFi with access point fallback, time from GPS, NTP and / or a DS3231 RTC, firmware updates over WiFi.
+
+![ESP32 web page](https://raw.githubusercontent.com/PA5DJ/SI5351-beacon-ESP32/main/docs/images/clk0-sequence.png)
 
 ## Hardware
 
